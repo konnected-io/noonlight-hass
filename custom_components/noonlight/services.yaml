@@ -14,3 +14,34 @@ create_alarm:
             - "police"
             - "fire"
             - "medical"
+    device_name:
+      name: Zone / sensor name
+      description: "Optional. Sent to the dispatcher as the activated device after the alarm is created (best-effort)."
+      required: false
+      example: "Hallway smoke detector"
+      selector:
+        text:
+    attribute:
+      name: Event attribute
+      description: "Noonlight event attribute (default smoke for fire, contact otherwise)."
+      required: false
+      selector:
+        select:
+          options: ["smoke", "contact", "motion", "water_leak", "freeze", "lock"]
+add_event:
+  name: Add event (zone detail)
+  description: "Tell the dispatcher which sensor/zone activated, on the active alarm."
+  fields:
+    device_name:
+      name: Zone / sensor name
+      required: true
+      example: "Bedroom 2 smoke detector"
+      selector:
+        text:
+    attribute:
+      name: Event attribute
+      required: false
+      default: "smoke"
+      selector:
+        select:
+          options: ["smoke", "contact", "motion", "water_leak", "freeze", "lock"]

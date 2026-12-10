@@ -120,10 +120,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Create a noonlight alarm from a service"""
         service = call.data.get("service", None)
         await noonlight_integration.create_alarm(alarm_types=[service])
+        # Optionally tell the dispatcher which zone/sensor tripped. Strictly
+        # best-effort and AFTER the alarm exists: it never delays or blocks the
+        # dispatch itself.
+        device_name = call.data.get("device_name")
+        if device_name:
+            hass.async_create_task(
+                noonlight_integration.send_event(
+                    device_name=device_name,
+                    attribute=call.data.get(
+                        "attribute", "smoke" if service == "fire" else "contact"
+                    ),
+                    value=call.data.get("value"),
+                )
+            )
 
     hass.services.async_register(
         DOMAIN, CONST_NOONLIGHT_HA_SERVICE_CREATE_ALARM, handle_create_alarm_service
     )
+
+    async def handle_add_event_service(call):
+        """Add a sensor event to the active Noonlight alarm."""
+        await noonlight_integration.send_event(
+            device_name=call.data["device_name"],
+            attribute=call.data.get("attribute", "smoke"),
+            value=call.data.get("value"),
+        )
+
+    hass.services.async_register(DOMAIN, "add_event", handle_add_event_service)
 
     async def check_api_token(now):
         """Check if the current API token has expired and renew if so."""
@@ -288,6 +312,73 @@ class NoonlightIntegration:
             token_response["expires"] = dt_util.utc_from_timestamp(0)
         self.client.set_token(token=token_response.get("token"))
         self._access_token_response = token_response
+
+    async def send_event(self, *, device_name, attribute="smoke", value=None):
+        """POST {base}/alarms/{id}/events (best-effort).
+
+        Tells the dispatcher which sensor/zone activated. Failures are logged and
+        surfaced as a persistent notification; they never affect the alarm.
+        """
+        default_values = {
+            "smoke": "detected", "contact": "open", "motion": "detected",
+            "water_leak": "detected", "freeze": "detected", "lock": "door_open",
+        }
+        value = value or default_values.get(attribute, "detected")
+        alarm = self._alarm
+        if alarm is None:
+            _LOGGER.warning("Noonlight send_event: no active alarm for %s", device_name)
+            return False
+        url = "{}/alarms/{}/events".format(self.config[CONF_API_ENDPOINT], alarm.id)
+        # The API answers 409 "resource_already_exist" to a second
+        # activated_alarm event on the same alarm, so only the first event per
+        # alarm is "activated_alarm"; later ones are "value_changed".
+        sent = getattr(self, "_event_alarm_ids", set())
+        event_type = (
+            "alarm.device.value_changed"
+            if alarm.id in sent
+            else "alarm.device.activated_alarm"
+        )
+        body = [
+            {
+                "event_type": event_type,
+                "event_time": dt_util.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                "meta": {
+                    "attribute": attribute,
+                    "value": value,
+                    "device_id": "ha-{}-{}".format(len(sent), str(device_name))[:64],
+                    "device_name": str(device_name)[:250],
+                    "device_model": "Home Assistant zone",
+                    "device_manufacturer": "Home Assistant",
+                },
+            }
+        ]
+        headers = {
+            "Authorization": "Bearer {}".format(self.access_token),
+            "Content-Type": "application/json",
+        }
+        try:
+            async with self._websession.post(
+                url, json=body, headers=headers, timeout=15
+            ) as resp:
+                text = await resp.text()
+                if resp.status >= 300:
+                    raise NoonlightException("HTTP {}: {}".format(resp.status, text[:300]))
+            sent.add(alarm.id)
+            self._event_alarm_ids = sent
+            _LOGGER.info(
+                "Noonlight %s event sent for alarm %s: %s", event_type, alarm.id, device_name
+            )
+            return True
+        except Exception as err:  # noqa: BLE001 - must never propagate
+            _LOGGER.error("Noonlight send_event failed for %s: %s", device_name, err)
+            persistent_notification.async_create(
+                self.hass,
+                "The alarm WAS dispatched, but Noonlight did not accept the zone "
+                "detail \"{}\".\n\n({})".format(device_name, err),
+                "Noonlight zone detail not sent",
+                "noonlight_event_failure",
+            )
+            return False
 
     async def update_alarm_status(self):
         """Update the status of the current alarm."""
